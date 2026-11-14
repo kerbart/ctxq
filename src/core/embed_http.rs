@@ -5,9 +5,11 @@
 //!   - **OpenAI-compatible** (`POST /v1/embeddings`), which also covers
 //!     LM Studio, llama.cpp server, vLLM, text-embeddings-inference, Infinity.
 //!
-//! Several instances can be declared: they are tried in order and the one
-//! that answers becomes the preferred one (fast machine first, local
-//! fallback behind). The model's task templates are applied here: omitting
+//! Several instances can be declared: each call tries them in order, so the
+//! first one stays primary and the others are only a fallback (kept loaded
+//! for 2 minutes instead of 24 hours).
+//!
+//! The model's task templates are applied here: omitting
 //! them degrades relevance without raising any error.
 
 use std::sync::Mutex;
@@ -88,7 +90,6 @@ enum EmbedError {
 pub struct HttpEmbedder {
     agent: ureq::Agent,
     settings: HttpSettings,
-    preferred: Mutex<usize>,
     /// Known once the first vector arrives; probed only if asked for earlier.
     dim: std::sync::OnceLock<usize>,
     id: String,
@@ -153,7 +154,6 @@ impl HttpEmbedder {
             .build();
         Ok(Self {
             agent,
-            preferred: Mutex::new(0),
             dim: std::sync::OnceLock::new(),
             // The model AND the templates make up the index identity: changing
             // either without rebuilding would return wrong results.
@@ -266,16 +266,13 @@ impl HttpEmbedder {
     }
 
     fn try_all(&self, texts: &[String]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+        // Always start from the first URL: the later ones are fallbacks
+        // (e.g. the NAS's own Ollama), never a new sticky preference.
         let urls = &self.settings.urls;
-        let start = *self.preferred.lock().unwrap();
         let mut last = None;
-        for attempt in 0..urls.len() {
-            let i = (start + attempt) % urls.len();
-            match self.call(&urls[i], texts) {
-                Ok(v) => {
-                    *self.preferred.lock().unwrap() = i;
-                    return Ok(v);
-                }
+        for i in 0..urls.len() {
+            match self.call(&urls[i], i == 0, texts) {
+                Ok(v) => return Ok(v),
                 Err(EmbedError::ContextTooLong) => return Err(EmbedError::ContextTooLong),
                 // Instance unreachable: move on to the next one.
                 Err(EmbedError::Other(e)) => last = Some(e),
@@ -286,13 +283,13 @@ impl HttpEmbedder {
         })))
     }
 
-    fn call(&self, base: &str, texts: &[String]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+    fn call(&self, base: &str, primary: bool, texts: &[String]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
         let _permit = self.acquire();
         let model = &self.settings.model;
         let (url, payload) = match self.settings.backend {
             Backend::Ollama => (
                 format!("{base}/api/embed"),
-                serde_json::json!({ "model": model, "input": texts, "keep_alive": "24h", "truncate": false }),
+                serde_json::json!({ "model": model, "input": texts, "keep_alive": if primary { "24h" } else { "2m" }, "truncate": false }),
             ),
             Backend::OpenAi => (
                 format!("{base}/v1/embeddings"),
