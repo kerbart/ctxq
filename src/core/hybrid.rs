@@ -113,6 +113,8 @@ pub struct DocEngine {
     settings: Settings,
     root: Option<PathBuf>,
     cache: Mutex<Option<MemIndex>>,
+    /// Set by the last search when it had to answer from BM25 alone.
+    last_warning: Mutex<Option<String>>,
 }
 
 impl DocEngine {
@@ -152,6 +154,7 @@ impl DocEngine {
             settings,
             root,
             cache: Mutex::new(None),
+            last_warning: Mutex::new(None),
         }
     }
 
@@ -166,6 +169,11 @@ impl DocEngine {
             }
         }
         self.settings.clone()
+    }
+
+    /// Why the last search was degraded (BM25 only), if it was.
+    pub fn last_warning(&self) -> Option<String> {
+        self.last_warning.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn invalidate(&self) {
@@ -192,7 +200,30 @@ impl DocEngine {
         self.ensure_vectors_coherent()?;
         let settings = self.settings();
         self.memory()?;
-        let qv = self.embed_query_cached(query)?;
+        // The question is embedded remotely at each new search: when the
+        // server does not answer, rank with BM25 alone rather than fail.
+        let qv = match self.embed_query_cached(query) {
+            Ok(v) => {
+                *self.last_warning.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                v
+            }
+            Err(e) if !self.embedder.is_local_hash() => {
+                let full = format!("{e:#}");
+                let server = settings.embed_urls().join(", ");
+                let why = if full.contains("timed out") {
+                    format!("no answer within {} s", settings.embed.query_timeout_secs)
+                } else if ["refused", "Connect error", "Dns", "Network Error", "reset", "broken pipe"].iter().any(|m| full.contains(m)) {
+                    "unreachable".to_string()
+                } else {
+                    full.chars().take(80).collect()
+                };
+                *self.last_warning.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                    "embedding server {server}: {why}. Lexical (BM25) results only."
+                ));
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
         let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let mem = guard.as_ref().context("in-memory index")?;
         if mem.chunks.is_empty() {

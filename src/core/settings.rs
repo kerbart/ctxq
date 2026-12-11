@@ -114,6 +114,9 @@ pub struct EmbedSettings {
     pub batch: usize,
     pub connect_timeout_secs: u64,
     pub read_timeout_secs: u64,
+    /// Read timeout for the question of a search (one short text): past it
+    /// the search answers from BM25 alone instead of hanging.
+    pub query_timeout_secs: u64,
     /// Explicit templates, keyed by model-name substring; win over known families.
     pub templates: BTreeMap<String, Templates>,
 }
@@ -130,6 +133,7 @@ impl Default for EmbedSettings {
             batch: 8,
             connect_timeout_secs: 2,
             read_timeout_secs: 300,
+            query_timeout_secs: 8,
             templates: BTreeMap::new(),
         }
     }

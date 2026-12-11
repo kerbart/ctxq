@@ -19,7 +19,8 @@ max_chars = 6000               # truncation before sending (deterministic index)
 concurrency = 1                # simultaneous requests: keep 1 on a shared server
 batch = 8                      # texts per request
 connect_timeout_secs = 2
-read_timeout_secs = 300
+read_timeout_secs = 300         # indexing batches
+query_timeout_secs = 8          # the question of a search; past it, BM25-only results + a warning
 # Task prefixes are applied automatically for known families (nomic, qwen3, e5,
 # embeddinggemma, arctic-embed, bge). Declare them for any other model —
 # omitting them degrades relevance silently. Changing them requires a rebuild.

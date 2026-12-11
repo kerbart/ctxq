@@ -47,6 +47,7 @@ pub struct HttpSettings {
     pub batch: usize,
     pub connect_timeout_secs: u64,
     pub read_timeout_secs: u64,
+    pub query_timeout_secs: u64,
 }
 
 impl HttpSettings {
@@ -66,6 +67,7 @@ impl HttpSettings {
             batch: s.embed.batch.max(1),
             connect_timeout_secs: s.embed.connect_timeout_secs,
             read_timeout_secs: s.embed.read_timeout_secs,
+            query_timeout_secs: s.embed.query_timeout_secs,
         }
     }
 }
@@ -92,6 +94,8 @@ enum EmbedError {
 
 pub struct HttpEmbedder {
     agent: ureq::Agent,
+    /// Same servers, short read timeout: the question of a search.
+    query_agent: ureq::Agent,
     settings: HttpSettings,
     /// Known once the first vector arrives; probed only if asked for earlier.
     dim: std::sync::OnceLock<usize>,
@@ -155,8 +159,13 @@ impl HttpEmbedder {
             .timeout_connect(Duration::from_secs(settings.connect_timeout_secs))
             .timeout_read(Duration::from_secs(settings.read_timeout_secs))
             .build();
+        let query_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(settings.connect_timeout_secs))
+            .timeout_read(Duration::from_secs(settings.query_timeout_secs.max(1)))
+            .build();
         Ok(Self {
             agent,
+            query_agent,
             dim: std::sync::OnceLock::new(),
             // The model AND the templates make up the index identity: changing
             // either without rebuilding would return wrong results.
@@ -184,7 +193,7 @@ impl HttpEmbedder {
         if let Some(d) = self.dim.get() {
             return *d;
         }
-        match self.embed_raw(&["dimension".to_string()]) {
+        match self.embed_raw(&["dimension".to_string()], false) {
             Ok(_) => self.dim.get().copied().unwrap_or(0),
             Err(e) => {
                 tracing::warn!("embedding service probe: {e:#}");
@@ -198,7 +207,7 @@ impl HttpEmbedder {
             .iter()
             .map(|t| self.settings.doc_template.replace("{t}", t))
             .collect();
-        self.embed_raw(&payloads)
+        self.embed_raw(&payloads, false)
     }
 
     pub fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
@@ -211,7 +220,7 @@ impl HttpEmbedder {
         };
         let q = template.replace("{q}", query);
         let v = self
-            .embed_raw(&[q])?
+            .embed_raw(&[q], true)?
             .pop()
             .ok_or_else(|| anyhow!("response without embedding"))?;
         self.query_cache
@@ -224,18 +233,18 @@ impl HttpEmbedder {
     /// Batch truncated then normalised (the dot product then equals the cosine).
     /// If the service complains that the context is exceeded, retry text by
     /// text, halving the one that does not fit.
-    fn embed_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    fn embed_raw(&self, texts: &[String], quick: bool) -> Result<Vec<Vec<f32>>> {
         let bodies: Vec<String> = texts
             .iter()
             .map(|t| t.chars().take(self.settings.max_chars).collect())
             .collect();
         let mut out = Vec::with_capacity(bodies.len());
         for lot in bodies.chunks(self.settings.batch) {
-            match self.try_all(lot) {
+            match self.try_all(lot, quick) {
                 Ok(v) => out.extend(v),
                 Err(EmbedError::ContextTooLong) => {
                     for b in lot {
-                        out.push(self.embed_one_shrinking(b.clone())?);
+                        out.push(self.embed_one_shrinking(b.clone(), quick)?);
                     }
                 }
                 Err(EmbedError::Other(e)) => return Err(e),
@@ -256,9 +265,9 @@ impl HttpEmbedder {
         Ok(out)
     }
 
-    fn embed_one_shrinking(&self, mut body: String) -> Result<Vec<f32>> {
+    fn embed_one_shrinking(&self, mut body: String, quick: bool) -> Result<Vec<f32>> {
         loop {
-            match self.try_all(std::slice::from_ref(&body)) {
+            match self.try_all(std::slice::from_ref(&body), quick) {
                 Ok(mut v) => return v.pop().ok_or_else(|| anyhow!("response without embedding")),
                 Err(EmbedError::ContextTooLong) if body.chars().count() > 200 => {
                     let keep = (body.chars().count() / 2).max(200);
@@ -272,13 +281,13 @@ impl HttpEmbedder {
         }
     }
 
-    fn try_all(&self, texts: &[String]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+    fn try_all(&self, texts: &[String], quick: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
         // Always start from the first URL: the later ones are fallbacks
         // (e.g. the NAS's own Ollama), never a new sticky preference.
         let urls = &self.settings.urls;
         let mut last = None;
         for i in 0..urls.len() {
-            match self.call(&urls[i], i == 0, texts) {
+            match self.call(&urls[i], i == 0, texts, quick) {
                 Ok(v) => return Ok(v),
                 Err(EmbedError::ContextTooLong) => return Err(EmbedError::ContextTooLong),
                 // Instance unreachable: move on to the next one.
@@ -290,7 +299,7 @@ impl HttpEmbedder {
         })))
     }
 
-    fn call(&self, base: &str, primary: bool, texts: &[String]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+    fn call(&self, base: &str, primary: bool, texts: &[String], quick: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
         let _permit = self.acquire();
         let model = &self.settings.model;
         let (url, payload) = match self.settings.backend {
@@ -303,7 +312,7 @@ impl HttpEmbedder {
                 serde_json::json!({ "model": model, "input": texts }),
             ),
         };
-        let mut req = self.agent.post(&url);
+        let mut req = if quick { &self.query_agent } else { &self.agent }.post(&url);
         if let Some(key) = &self.settings.api_key {
             req = req.set("Authorization", &format!("Bearer {key}"));
         }

@@ -161,6 +161,9 @@ pub fn render(query: &str, data: &Value, full: bool, fr: bool, root: &Path, took
         .map(|d| if d.as_millis() < 1000 { format!(" · {} ms", d.as_millis()) } else { format!(" · {:.1} s", d.as_secs_f64()) })
         .unwrap_or_default();
     out.push_str(&format!("\n {ACCENT}{BOLD}ctx{RESET}{ACCENT}q{RESET}  {BOLD}{}{RESET}  {MUTE}{count}{took}{RESET}\n", cut(query, w.saturating_sub(30))));
+    if let Some(w) = data["warning"].as_str() {
+        out.push_str(&format!(" {ACCENT}⚠{RESET} {MUTE}{w}{RESET}\n"));
+    }
     if results.is_empty() {
         out.push_str(&format!("\n   {MUTE}{}{RESET}\n\n", if fr { "aucun passage trouvé" } else { "no passage found" }));
         return out;

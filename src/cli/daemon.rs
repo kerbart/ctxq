@@ -458,6 +458,9 @@ pub fn format_results(query: &str, data: &Value, full: bool, lang_fr: bool) -> S
         "Results for"
     };
     let mut out = vec![format!("## {header} : \"{query}\"\n")];
+    if let Some(w) = data["warning"].as_str() {
+        out.push(format!("⚠ {w}\n"));
+    }
     for r in data["results"].as_array().into_iter().flatten() {
         let score = r["score"].as_f64().unwrap_or(0.0);
         let crumb = r["breadcrumb"]

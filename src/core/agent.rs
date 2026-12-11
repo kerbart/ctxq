@@ -90,6 +90,9 @@ pub fn search(engine: &DocEngine, root: &Path, args: &SearchArgs) -> Result<Valu
         })
         .collect();
     let mut out = json!({ "query": args.query, "results": results });
+    if let Some(w) = engine.last_warning() {
+        out["warning"] = json!(w);
+    }
     if let Some(upgrade) = upgrade_from_engine(engine) {
         out["upgrade"] = upgrade.to_json();
     }
