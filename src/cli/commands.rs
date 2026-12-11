@@ -24,6 +24,7 @@ pub(crate) fn sync_code_graph(
     on_file: Option<&mut dyn FnMut(usize, &str)>,
 ) -> Result<Option<crate::code::sync::SyncReport>> {
     if !settings.code.enabled {
+        refresh_links(paths);
         return Ok(None);
     }
     let mut store = crate::code::store::CodeStore::open(&paths.docs_db)?;
@@ -37,12 +38,54 @@ pub(crate) fn sync_code_graph(
             .collect(),
         max_file_bytes: settings.collect.max_file_bytes,
     };
-    Ok(Some(crate::code::sync::sync_tree_with(
-        &mut store,
-        &paths.root_dir,
-        &rules,
-        on_file,
-    )?))
+    let report = crate::code::sync::sync_tree_with(&mut store, &paths.root_dir, &rules, on_file)?;
+    drop(store);
+    refresh_links(paths);
+    Ok(Some(report))
+}
+
+/// Doc → code links follow the docs and the code graph: refreshed after both.
+/// A failure only loses the links, never the sync.
+fn refresh_links(paths: &ProjectPaths) -> Option<crate::core::links::LinkReport> {
+    let res = rusqlite::Connection::open(&paths.docs_db)
+        .map_err(anyhow::Error::from)
+        .and_then(|c| {
+            c.busy_timeout(std::time::Duration::from_secs(30))?;
+            crate::core::links::refresh(&c)
+        });
+    match res {
+        Ok(r) => Some(r),
+        Err(e) => {
+            tracing::warn!("doc → code links: {e:#}");
+            None
+        }
+    }
+}
+
+/// `ctxq links`: rebuilds the doc → code links from the stored index (no file
+/// is read) and prints their counts.
+pub fn run_links(target: Option<&Path>) -> Result<()> {
+    let paths = paths(target)?;
+    if !paths.docs_db.exists() {
+        bail!("no index for {}; run `ctxq sync`", paths.root_dir.display());
+    }
+    let conn = rusqlite::Connection::open(&paths.docs_db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    let t0 = std::time::Instant::now();
+    let r = crate::core::links::refresh(&conn)?;
+    let idx = crate::core::links::LinkIndex::load(&conn);
+    let edges: usize = idx.by_chunk.values().map(Vec::len).sum();
+    println!(
+        "links: {} documents re-scanned{} in {} ms, {} stored; {} kept for search ({} passages citing {} code files)",
+        r.docs_relinked,
+        if r.full { " (full)" } else { "" },
+        t0.elapsed().as_millis(),
+        r.links,
+        edges,
+        idx.by_chunk.len(),
+        idx.cited_by.len()
+    );
+    Ok(())
 }
 
 fn paths(target: Option<&Path>) -> Result<ProjectPaths> {
@@ -119,9 +162,15 @@ pub fn run_search(
     let paths = paths(target)?;
     let settings = Settings::load(&paths.root_dir)?;
     let fr = settings.scan.lang.eq_ignore_ascii_case("fr");
+    let root = paths.root_dir.clone();
     let emit = |data: &Value| {
         if json_out {
             println!("{data}");
+        } else if crate::cli::pretty::enabled() {
+            print!(
+                "{}",
+                crate::cli::pretty::render(query, data, full, fr, &root)
+            );
         } else {
             print!("{}", format_results(query, data, full, fr));
         }
@@ -566,7 +615,7 @@ pub fn run_q(req: QRequest<'_>, embedder: impl FnOnce() -> Result<Embedder>) -> 
             if resp["ok"].as_bool() != Some(true) {
                 bail!("{}", resp["error"].as_str().unwrap_or("daemon error"));
             }
-            emit_q(query, &resp["data"], full, json_out, fr);
+            emit_q(query, &resp["data"], full, json_out, fr, &paths.root_dir);
             return Ok(());
         }
     }
@@ -581,13 +630,18 @@ pub fn run_q(req: QRequest<'_>, embedder: impl FnOnce() -> Result<Embedder>) -> 
             max_chars: 0,
         },
     )?;
-    emit_q(query, &data, full, json_out, fr);
+    emit_q(query, &data, full, json_out, fr, &paths.root_dir);
     Ok(())
 }
 
-fn emit_q(query: &str, data: &Value, full: bool, json_out: bool, fr: bool) {
+fn emit_q(query: &str, data: &Value, full: bool, json_out: bool, fr: bool, root: &std::path::Path) {
     if json_out {
         println!("{}", legacy_json(data));
+    } else if crate::cli::pretty::enabled() {
+        print!(
+            "{}",
+            crate::cli::pretty::render(query, data, full, fr, root)
+        );
     } else {
         print!("{}", format_results(query, data, full, fr));
     }

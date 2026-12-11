@@ -15,6 +15,7 @@ use crate::core::convert::{self, is_convertible};
 use crate::core::docmeta::{self, DocMeta, SearchFilters};
 use crate::core::doctext;
 use crate::core::lexical::{self, IdRouter};
+use crate::core::links;
 use crate::core::mdchunk::{self, CRUMB_SEP};
 use crate::core::parse_issues::{self, ParseIssue, KIND_QUARANTINED, KIND_UNUSABLE};
 use crate::core::parser::{parse_markdown, DocChunk};
@@ -78,6 +79,8 @@ pub struct SearchHit {
     pub score: Option<f32>,
     pub meta: Option<DocMeta>,
     pub origin: Option<String>,
+    /// Code passage: a document citing this file (doc → code links).
+    pub documented_in: Option<String>,
 }
 
 /// `cos + α · bm25 / bm25_max`. A zero `bm25_max` gives no lexical contribution.
@@ -96,6 +99,12 @@ struct MemIndex {
     corpus: lexical::Corpus,
     meta: HashMap<String, DocMeta>,
     modified: HashMap<String, String>,
+    /// Chunk index → code it cites (path, definition line or 0).
+    links: HashMap<usize, Vec<(String, usize)>>,
+    /// Code path → citing documents, most mentions first.
+    cited_by: HashMap<String, Vec<String>>,
+    /// Source → its chunk index range (chunks are ordered by source).
+    spans: HashMap<String, (usize, usize)>,
 }
 
 pub struct DocEngine {
@@ -204,7 +213,9 @@ impl DocEngine {
         }
         let qtoks: HashSet<String> = lexical::tokenize(query).into_iter().collect();
         let hits = match settings.search.fusion {
-            crate::core::settings::Fusion::Rrf => rrf_hits(mem, &qv, &qtoks, &allowed, limit),
+            crate::core::settings::Fusion::Rrf => {
+                rrf_hits(mem, query, &qv, &qtoks, &allowed, limit, &settings)
+            }
             crate::core::settings::Fusion::Score => score_hits(
                 mem,
                 ScoreOpts {
@@ -215,10 +226,12 @@ impl DocEngine {
                     alpha,
                     settings: &settings,
                     filtered: !filters.is_empty(),
+                    code_query: lexical::is_code_query(query),
                 },
             ),
         };
         let mut hits = attach_meta(hits, mem);
+        attach_doc_refs(&mut hits, mem);
         drop(guard);
         self.federate(query, &qv, limit, &settings, &mut hits)?;
         if settings.search.max_per_source > 0 {
@@ -517,7 +530,11 @@ impl DocEngine {
 
     fn embed_query_cached(&self, query: &str) -> Result<Vec<f32>> {
         let id = format!("query:{}", self.embedder.id());
-        let dig = digest(query);
+        let dig = if self.settings().search.code_instruction && lexical::is_code_query(query) {
+            digest(&format!("code-instruct|{query}"))
+        } else {
+            digest(query)
+        };
         if let Some(v) = cache_get(&self.conn, &id, &dig)? {
             return Ok(v);
         }
@@ -590,6 +607,23 @@ impl DocEngine {
         }
         let corpus = lexical::Corpus::new(&chunks);
         let meta = docmeta::load_all(&self.conn).unwrap_or_default();
+        let mut spans: HashMap<String, (usize, usize)> = HashMap::new();
+        for (i, ch) in chunks.iter().enumerate() {
+            spans
+                .entry(ch.source_path.clone())
+                .and_modify(|s| s.1 = i + 1)
+                .or_insert((i, i + 1));
+        }
+        let link_index = links::LinkIndex::load(&self.conn);
+        let mut links = HashMap::new();
+        if !link_index.by_chunk.is_empty() {
+            for (i, ch) in chunks.iter().enumerate() {
+                if let Some(v) = link_index.by_chunk.get(&ch.id) {
+                    links.insert(i, v.clone());
+                }
+            }
+        }
+        let cited_by = link_index.cited_by;
         let mut modified = HashMap::new();
         {
             let mut stmt = self
@@ -606,6 +640,9 @@ impl DocEngine {
             corpus,
             meta,
             modified,
+            links,
+            cited_by,
+            spans,
         });
         Ok(())
     }
@@ -671,6 +708,7 @@ impl DocEngine {
                             score: Some(h.score * weight),
                             meta: None,
                             origin: Some(label.clone()),
+                            documented_in: None,
                         });
                     }
                 }
@@ -803,6 +841,9 @@ fn cosine_at(mem: &MemIndex, qv: &[f32], i: usize) -> f32 {
     crate::core::vector::cosine_similarity(qv, &mem.vectors[i])
 }
 
+/// Source windows added to the candidates of an implementation question.
+const CODE_POOL: usize = 20;
+
 struct ScoreOpts<'a> {
     qv: &'a [f32],
     qtoks: &'a HashSet<String>,
@@ -811,6 +852,7 @@ struct ScoreOpts<'a> {
     alpha: f32,
     settings: &'a Settings,
     filtered: bool,
+    code_query: bool,
 }
 
 fn score_hits(mem: &MemIndex, opts: ScoreOpts<'_>) -> Vec<SearchHit> {
@@ -822,6 +864,7 @@ fn score_hits(mem: &MemIndex, opts: ScoreOpts<'_>) -> Vec<SearchHit> {
         alpha,
         settings,
         filtered,
+        code_query,
     } = opts;
     let mut cos = vec![f32::NEG_INFINITY; mem.chunks.len()];
     for (i, ch) in mem.chunks.iter().enumerate() {
@@ -833,6 +876,21 @@ fn score_hits(mem: &MemIndex, opts: ScoreOpts<'_>) -> Vec<SearchHit> {
     let pool = lexical::top_indices(&cos, dense_n.min(mem.chunks.len()));
     let pool: Vec<usize> = pool.into_iter().filter(|&i| cos[i].is_finite()).collect();
     let mut cand = pool.clone();
+    if code_query {
+        // Specs describing a feature crowd the dense pool out of the code
+        // that implements it: give the nearest source windows a seat.
+        let mut code_cos = vec![f32::NEG_INFINITY; mem.chunks.len()];
+        for (i, ch) in mem.chunks.iter().enumerate() {
+            if cos[i].is_finite() && lexical::is_code_path(&ch.source_path) {
+                code_cos[i] = cos[i];
+            }
+        }
+        for i in lexical::top_indices(&code_cos, CODE_POOL.min(mem.chunks.len())) {
+            if code_cos[i].is_finite() && !cand.contains(&i) {
+                cand.push(i);
+            }
+        }
+    }
     if alpha > 0.0 {
         for i in mem.corpus.bm25_global_top(qtoks, settings.search.lex_pool) {
             if allowed.contains(&mem.chunks[i].source_path) && !cand.contains(&i) {
@@ -842,18 +900,90 @@ fn score_hits(mem: &MemIndex, opts: ScoreOpts<'_>) -> Vec<SearchHit> {
     }
     let bm = mem.corpus.bm25_pool(qtoks, &mem.chunks, &cand);
     let bm25_max = mem.corpus.bm25_max(qtoks);
-    let mut hits = Vec::with_capacity(cand.len());
-    for (k, &i) in cand.iter().enumerate() {
-        let ch = &mem.chunks[i];
-        let score = fuse_score(cos[i], bm[k], bm25_max, alpha);
-        hits.push(hit_from(ch, score, None));
-    }
+    let prior = PathPrior::new(&settings.search.path_weights)
+        .with_code_boost(code_query, settings.search.code_boost);
+    let mut scored: Vec<(usize, f32)> = cand
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| {
+            let ch = &mem.chunks[i];
+            (
+                i,
+                prior.apply(&ch.source_path, fuse_score(cos[i], bm[k], bm25_max, alpha)),
+            )
+        })
+        .collect();
+    let own = |idx: &[usize]| -> Vec<f32> {
+        let b = mem.corpus.bm25_pool(qtoks, &mem.chunks, idx);
+        idx.iter()
+            .zip(b)
+            .map(|(&i, b)| fuse_score(cos[i], b, bm25_max, alpha))
+            .collect()
+    };
+    expand_links(
+        mem,
+        &mut scored,
+        &own,
+        allowed,
+        &prior,
+        link_opts(settings, code_query),
+    );
+    let mut hits: Vec<SearchHit> = scored
+        .into_iter()
+        .map(|(i, score)| hit_from(&mem.chunks[i], score, None))
+        .collect();
     sort_hits(&mut hits);
     cap_then(
         hits,
         settings.search.max_per_source,
         limit.saturating_mul(4).max(limit),
     )
+}
+
+/// `[[search.path_weights]]` compiled once per query, plus the code boost.
+struct PathPrior(Vec<(globset::GlobMatcher, f32)>, f32);
+
+impl PathPrior {
+    fn new(weights: &[crate::core::settings::PathWeight]) -> Self {
+        Self(
+            weights
+                .iter()
+                .filter_map(|w| match globset::Glob::new(&w.glob) {
+                    Ok(g) => Some((g.compile_matcher(), w.weight)),
+                    Err(e) => {
+                        warn_once(format!("search.path_weights: bad glob {:?}: {e}", w.glob));
+                        None
+                    }
+                })
+                .collect(),
+            1.0,
+        )
+    }
+
+    fn with_code_boost(mut self, code_query: bool, boost: f32) -> Self {
+        if code_query {
+            self.1 = boost;
+        }
+        self
+    }
+
+    /// Scales a positive score (a negative one is already at the bottom).
+    fn apply(&self, path: &str, score: f32) -> f32 {
+        if score <= 0.0 {
+            return score;
+        }
+        let w = self
+            .0
+            .iter()
+            .find(|(m, _)| m.is_match(path))
+            .map_or(1.0, |(_, w)| *w);
+        let code = if self.1 != 1.0 && lexical::is_code_path(path) {
+            self.1
+        } else {
+            1.0
+        };
+        score * w * code
+    }
 }
 
 fn dense_width(limit: usize, settings: &Settings, filtered: bool) -> usize {
@@ -881,10 +1011,12 @@ fn cap_then(hits: Vec<SearchHit>, max_per: usize, keep: usize) -> Vec<SearchHit>
 
 fn rrf_hits(
     mem: &MemIndex,
+    query: &str,
     qv: &[f32],
     qtoks: &HashSet<String>,
     allowed: &HashSet<String>,
     limit: usize,
+    settings: &Settings,
 ) -> Vec<SearchHit> {
     let n = ranking::MIN_CHANNEL_CANDIDATES.max(limit.saturating_mul(ranking::CHANNEL_OVERFETCH));
     let mut cos = vec![f32::NEG_INFINITY; mem.chunks.len()];
@@ -908,12 +1040,159 @@ fn rrf_hits(
     for (rank, i) in lex.iter().enumerate() {
         *scores.entry(*i).or_insert(0.0) += FTS_CHANNEL_WEIGHT / (RRF_K + rank as f32 + 1.0);
     }
-    let mut hits: Vec<SearchHit> = scores
+    let prior = PathPrior::new(&settings.search.path_weights);
+    let mut scored: Vec<(usize, f32)> = scores
+        .into_iter()
+        .map(|(i, score)| (i, prior.apply(&mem.chunks[i].source_path, score)))
+        .collect();
+    let code_query = lexical::is_code_query(query);
+    let own = |idx: &[usize]| -> Vec<f32> { idx.iter().map(|&i| cos[i]).collect() };
+    expand_links(
+        mem,
+        &mut scored,
+        &own,
+        allowed,
+        &prior,
+        link_opts(settings, code_query),
+    );
+    let mut hits: Vec<SearchHit> = scored
         .into_iter()
         .map(|(i, score)| hit_from(&mem.chunks[i], score, None))
         .collect();
     sort_hits(&mut hits);
     hits
+}
+
+/// (weight, seeds) of the one-hop doc → code expansion for this question.
+fn link_opts(settings: &Settings, code_query: bool) -> (f32, usize) {
+    let w = if code_query {
+        settings.search.link_weight
+    } else {
+        settings.search.link_weight_other
+    };
+    (w, settings.search.link_seeds)
+}
+
+/// One hop along doc → code links: the candidate passages of the `seeds` best
+/// files, when they are documentation, lend up to `weight ×` their score to the
+/// code they cite. The code window taken is the one holding the cited symbol,
+/// else the file's window closest to the question (`own` = its own fused
+/// score). Siblings cited by one passage share the lend in proportion to their
+/// own relevance: a review listing 30 files promotes the one the question is
+/// about. A code passage keeps its own score when higher.
+fn expand_links(
+    mem: &MemIndex,
+    scored: &mut Vec<(usize, f32)>,
+    own: &dyn Fn(&[usize]) -> Vec<f32>,
+    allowed: &HashSet<String>,
+    prior: &PathPrior,
+    (weight, seeds): (f32, usize),
+) {
+    if weight <= 0.0 || seeds == 0 || mem.links.is_empty() {
+        return;
+    }
+    let mut order: Vec<(usize, f32)> = scored.clone();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut seed_src: HashSet<&str> = HashSet::new();
+    for &(i, _) in &order {
+        if seed_src.len() >= seeds {
+            break;
+        }
+        seed_src.insert(mem.chunks[i].source_path.as_str());
+    }
+    // (seed score, candidate windows of each cited file) per citing passage.
+    let mut groups: Vec<(f32, Vec<(&str, Vec<usize>)>)> = Vec::new();
+    for &(i, score) in &order {
+        let src = mem.chunks[i].source_path.as_str();
+        if score <= 0.0 || !seed_src.contains(src) || lexical::is_code_path(src) {
+            continue;
+        }
+        let Some(cites) = mem.links.get(&i) else {
+            continue;
+        };
+        let mut files = Vec::new();
+        for (code, line) in cites {
+            if !allowed.contains(code) {
+                continue;
+            }
+            let Some(&(a, b)) = mem.spans.get(code) else {
+                continue;
+            };
+            let at = (*line > 0)
+                .then(|| {
+                    (a..b).find(|&j| {
+                        mem.chunks[j].start_line <= *line && *line <= mem.chunks[j].end_line
+                    })
+                })
+                .flatten();
+            files.push((
+                code.as_str(),
+                at.map_or_else(|| (a..b).collect(), |j| vec![j]),
+            ));
+        }
+        if !files.is_empty() {
+            groups.push((score, files));
+        }
+    }
+    if groups.is_empty() {
+        return;
+    }
+    let mut need: Vec<usize> = groups
+        .iter()
+        .flat_map(|g| g.1.iter().flat_map(|f| f.1.iter().copied()))
+        .collect();
+    need.sort_unstable();
+    need.dedup();
+    let own_of: HashMap<usize, f32> = need.iter().copied().zip(own(&need)).collect();
+    let mut lent: HashMap<usize, f32> = HashMap::new();
+    for (score, files) in groups {
+        let best: Vec<(&str, usize, f32)> = files
+            .into_iter()
+            .filter_map(|(code, ws)| {
+                ws.into_iter()
+                    .map(|j| (j, own_of[&j]))
+                    .max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.cmp(&x.0)))
+                    .map(|(j, o)| (code, j, o))
+            })
+            .collect();
+        let top = best.iter().map(|b| b.2).fold(f32::NEG_INFINITY, f32::max);
+        if !(top > 0.0) {
+            continue;
+        }
+        for (code, j, o) in best {
+            let s = prior.apply(code, weight * score * (o / top).max(0.0));
+            let e = lent.entry(j).or_insert(f32::NEG_INFINITY);
+            *e = e.max(s);
+        }
+    }
+    let mut lent: Vec<(usize, f32)> = lent.into_iter().collect();
+    lent.sort_unstable_by_key(|x| x.0);
+    for (j, s) in lent {
+        match scored.iter_mut().find(|x| x.0 == j) {
+            Some(x) => x.1 = x.1.max(s),
+            None => scored.push((j, s)),
+        }
+    }
+}
+
+/// Code hits name one document citing them, preferably one already listed.
+fn attach_doc_refs(hits: &mut [SearchHit], mem: &MemIndex) {
+    if mem.cited_by.is_empty() {
+        return;
+    }
+    let listed: HashSet<String> = hits.iter().map(|h| h.source.clone()).collect();
+    for h in hits.iter_mut() {
+        if h.origin.is_some() {
+            continue;
+        }
+        if let Some(docs) = mem.cited_by.get(&h.source) {
+            h.documented_in = docs
+                .iter()
+                .find(|d| listed.contains(*d))
+                .or_else(|| docs.first())
+                .cloned();
+        }
+    }
 }
 
 fn hit_from(ch: &DocChunk, score: f32, origin: Option<String>) -> SearchHit {
@@ -927,6 +1206,7 @@ fn hit_from(ch: &DocChunk, score: f32, origin: Option<String>) -> SearchHit {
         score: Some(score),
         meta: None,
         origin,
+        documented_in: None,
     }
 }
 
@@ -980,7 +1260,10 @@ fn ingest_file(
     let per_row = (office && ext == "xlsx") || mdchunk::in_dirs(rel, per_row_dirs);
     // Prose formats keep heading sections; source and config files have no
     // headings and go in line windows.
-    let prose = matches!(ext.as_str(), "html" | "htm" | "txt" | "rst" | "adoc" | "org");
+    let prose = matches!(
+        ext.as_str(),
+        "html" | "htm" | "txt" | "rst" | "adoc" | "org"
+    );
     let chunks = if markdown || office {
         mdchunk::chunk_markdown(rel, &text, per_row)
     } else if prose {
@@ -1119,12 +1402,69 @@ fn wanted(path: &Path, restricted: bool) -> bool {
     // the code (bench mediatransport 2026-11-09: 0/8 code answers found).
     // Minified bundles are noise, not code to read.
     const CODE: &[&str] = &[
-        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "pyi", "go", "java", "kt", "kts",
-        "scala", "groovy", "gradle", "cs", "fs", "vb", "c", "h", "cc", "cpp", "hpp", "m", "mm",
-        "swift", "rb", "php", "pl", "lua", "r", "dart", "ex", "exs", "erl", "clj", "hs", "ml",
-        "zig", "nim", "vue", "svelte", "astro", "sh", "bash", "zsh", "fish", "ps1", "bat",
-        "tf", "hcl", "j2", "jinja", "tpl", "proto", "graphql", "gql", "sql", "nix", "cmake",
-        "mk", "dockerfile",
+        "rs",
+        "ts",
+        "tsx",
+        "js",
+        "jsx",
+        "mjs",
+        "cjs",
+        "py",
+        "pyi",
+        "go",
+        "java",
+        "kt",
+        "kts",
+        "scala",
+        "groovy",
+        "gradle",
+        "cs",
+        "fs",
+        "vb",
+        "c",
+        "h",
+        "cc",
+        "cpp",
+        "hpp",
+        "m",
+        "mm",
+        "swift",
+        "rb",
+        "php",
+        "pl",
+        "lua",
+        "r",
+        "dart",
+        "ex",
+        "exs",
+        "erl",
+        "clj",
+        "hs",
+        "ml",
+        "zig",
+        "nim",
+        "vue",
+        "svelte",
+        "astro",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "ps1",
+        "bat",
+        "tf",
+        "hcl",
+        "j2",
+        "jinja",
+        "tpl",
+        "proto",
+        "graphql",
+        "gql",
+        "sql",
+        "nix",
+        "cmake",
+        "mk",
+        "dockerfile",
     ];
     if CODE.contains(&ext.as_str()) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1288,6 +1628,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
     )?;
     docmeta::init_tables(conn)?;
     parse_issues::init_table(conn)?;
+    // `doc_links` is created by `links::refresh` (sync): opening an index for
+    // search must not alter its schema; a missing table means no links.
     Ok(())
 }
 
@@ -1603,5 +1945,50 @@ mod tests {
             .collect();
         assert_eq!(ids, ids2);
         assert_eq!(a[0].source, "a.md");
+    }
+
+    fn linked_workspace(toml: &str) -> (tempfile::TempDir, DocEngine) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src/billing")).unwrap();
+        std::fs::write(dir.path().join("ctxq.toml"), toml).unwrap();
+        std::fs::write(
+            dir.path().join("docs/adr.md"),
+            "# ADR\n\n## Seuils\n\nLe classement des clients par seuil de consommation \
+             annuelle est fait dans `src/billing/energyBand.ts`.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/billing/energyBand.ts"),
+            "export function computeBand(kwh: number): string {\n  return kwh > 100 ? 'high' : 'low';\n}\n",
+        )
+        .unwrap();
+        let mut engine = DocEngine::in_memory().unwrap();
+        engine.sync_directory_incremental(dir.path(), None).unwrap();
+        links::refresh(engine.conn()).unwrap();
+        engine.invalidate();
+        (dir, engine)
+    }
+
+    #[test]
+    fn cited_code_borrows_the_score_of_the_citing_doc() {
+        let q = "classement des clients par seuil de consommation";
+        let (_d, engine) = linked_workspace("[search]\nlink_weight_other = 0.8\n");
+        let hits = engine.search(q, 5).unwrap();
+        assert_eq!(hits[0].source, "docs/adr.md");
+        let code = hits
+            .iter()
+            .find(|h| h.source == "src/billing/energyBand.ts")
+            .unwrap();
+        assert!(code.score.unwrap() >= 0.79 * hits[0].score.unwrap());
+        assert_eq!(code.documented_in.as_deref(), Some("docs/adr.md"));
+        assert_eq!(hits[0].documented_in, None);
+
+        let (_d, off) = linked_workspace("[search]\nlink_weight = 0\nlink_weight_other = 0\n");
+        let hits = off.search(q, 5).unwrap();
+        let code = hits
+            .iter()
+            .find(|h| h.source == "src/billing/energyBand.ts");
+        assert!(code.map_or(true, |c| c.score.unwrap() < 0.79 * hits[0].score.unwrap()));
     }
 }

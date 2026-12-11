@@ -62,6 +62,20 @@ fn with_search_aliases(mut value: Value, full: bool) -> Value {
             obj.insert("path".into(), source);
             obj.insert("line".into(), line);
             obj.insert("section".into(), section);
+            // Agent tokens: array order is the rank, null origin and a bare
+            // markdown source type say nothing, 3 decimals of score are noise.
+            obj.remove("rank");
+            if obj.get("origin").is_some_and(Value::is_null) {
+                obj.remove("origin");
+            }
+            if obj.get("meta").and_then(Value::as_object).is_some_and(|m| {
+                m.len() == 1 && m.get("source_type").and_then(Value::as_str) == Some("markdown")
+            }) {
+                obj.remove("meta");
+            }
+            if let Some(score) = obj.get("score").and_then(Value::as_f64) {
+                obj.insert("score".into(), json!((score * 100.0).round() / 100.0));
+            }
             if !full {
                 if let Some(text) = obj.get("text").and_then(Value::as_str) {
                     if text.chars().count() > SNIPPET_CHARS {

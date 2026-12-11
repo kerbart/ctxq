@@ -37,6 +37,21 @@ max_per_source = 2             # results per file at most (0 = unlimited)
 dedup_min_chars = 200          # identical texts at least this long are kept once
 # Words announcing an identifier lookup ("port", "domain", "container"…).
 # lookup_terms = ["port", "endpoint", "queue"]
+code_boost = 1.15              # source passages on "where is X implemented" questions (1.0 = off)
+code_instruction = true        # qwen3-style "Instruct:" query asks for code on such questions
+# Doc → code links: `sync` records the code files and symbols each documentation
+# passage cites (`Arbitrator.cs`, `src/auth/safeReturnPath.ts`, `energy_band_score`),
+# lexically. A passage of the `link_seeds` best files lends up to `link_weight` × its
+# score to the code it cites (siblings in proportion to their own relevance), and
+# code hits name a citing document (`documented_in`). 0 = off. `ctxq links` rebuilds.
+link_weight = 0.95             # on "where is X implemented" questions
+link_weight_other = 0.8        # on every other question
+link_seeds = 3                 # top-ranked files whose citations are followed
+# Score multipliers by path glob, first match wins: demote summaries, exports
+# or copies that outrank the primary source (weight < 1), or promote (> 1).
+# [[search.path_weights]]
+# glob = "context/analyses/**"
+# weight = 0.6
 
 [collect]
 roots = ["."]                  # in priority order (earliest wins deduplication)

@@ -77,6 +77,8 @@ fn passthrough_query() -> String {
 /// documents and queries; omitting them degrades relevance silently.
 const KNOWN_TEMPLATES: &[(&str, &str, &str)] = &[
     ("nomic", "search_document: {t}", "search_query: {q}"),
+    // NVIDIA Nemotron-3-Embed (model card: "query: " / "passage: ").
+    ("nemotron", "passage: {t}", "query: {q}"),
     (
         "qwen3",
         "{t}",
@@ -184,6 +186,32 @@ pub struct SearchSettings {
     /// Words that announce an identifier lookup even when the query holds none
     /// (« what port does X use »). Replaces the built-in list when set.
     pub lookup_terms: Option<Vec<String>>,
+    /// Score multipliers by path glob, first match wins (`weight < 1` demotes
+    /// summaries, exports or copies that outrank the primary source).
+    pub path_weights: Vec<PathWeight>,
+    /// Multiplier for source-code passages when the question asks where
+    /// something is implemented (« où est calculé… », "which module…").
+    /// 1.0 disables it.
+    pub code_boost: f32,
+    /// Instruction-tuned embedders (`Instruct: …` query template, qwen3):
+    /// ask for source code instead of documentation on implementation
+    /// questions. `CTXQ_CODE_INSTRUCT=0` disables it.
+    pub code_instruction: bool,
+    /// Doc → code links (`ctxq sync` extracts the files and symbols a
+    /// passage cites): a documentation passage among the top `link_seeds`
+    /// lends this fraction of its score to the code it cites, on questions
+    /// asking where something is implemented. 0 disables it.
+    pub link_weight: f32,
+    /// Same, on every other question.
+    pub link_weight_other: f32,
+    /// Top-ranked passages (distinct files) whose citations are followed.
+    pub link_seeds: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PathWeight {
+    pub glob: String,
+    pub weight: f32,
 }
 
 impl Default for SearchSettings {
@@ -197,6 +225,12 @@ impl Default for SearchSettings {
             max_per_source: 2,
             dedup_min_chars: 200,
             lookup_terms: None,
+            path_weights: Vec::new(),
+            code_boost: 1.15,
+            code_instruction: true,
+            link_weight: 0.95,
+            link_weight_other: 0.8,
+            link_seeds: 3,
         }
     }
 }
@@ -549,6 +583,21 @@ impl Settings {
         if let Some(v) = env_parsed("CTXQ_LEX_POOL") {
             self.search.lex_pool = v;
         }
+        if let Some(v) = env("CTXQ_CODE_INSTRUCT") {
+            self.search.code_instruction = !matches!(v.as_str(), "0" | "false" | "off");
+        }
+        if let Some(v) = env_parsed("CTXQ_CODE_BOOST") {
+            self.search.code_boost = v;
+        }
+        if let Some(v) = env_parsed("CTXQ_LINK_WEIGHT") {
+            self.search.link_weight = v;
+        }
+        if let Some(v) = env_parsed("CTXQ_LINK_WEIGHT_OTHER") {
+            self.search.link_weight_other = v;
+        }
+        if let Some(v) = env_parsed("CTXQ_LINK_SEEDS") {
+            self.search.link_seeds = v;
+        }
         if let Some(v) = env_parsed("CTXQ_MAX_PER_SOURCE") {
             self.search.max_per_source = v;
         }
@@ -614,6 +663,9 @@ mod tests {
         let d = Settings::default();
         assert_eq!(s.embed.backend, d.embed.backend);
         assert_eq!(s.search.alpha, d.search.alpha);
+        assert_eq!(s.search.link_weight, d.search.link_weight);
+        assert_eq!(s.search.link_weight_other, d.search.link_weight_other);
+        assert_eq!(s.search.link_seeds, d.search.link_seeds);
         assert_eq!(s.collect.max_document_bytes, d.collect.max_document_bytes);
         assert_eq!(s.collect.exclude_dir_names, d.collect.exclude_dir_names);
         assert_eq!(s.scan.output_dir, d.scan.output_dir);

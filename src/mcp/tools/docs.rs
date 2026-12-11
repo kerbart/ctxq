@@ -162,7 +162,8 @@ pub fn search(server: &McpServer, raw_args: &Value) -> ToolOutcome {
         out["truncated"] = json!(true);
     }
     let _ = query; // validated above; forwarded to the backend inside raw_args
-    ToolOutcome::ok_json(&out)
+    // Compact JSON: indentation is a third of a pretty-printed answer.
+    ToolOutcome::ok(serde_json::to_string(&out).unwrap_or_else(|e| e.to_string()))
 }
 
 pub fn context(server: &McpServer, raw_args: &Value) -> ToolOutcome {

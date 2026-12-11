@@ -10,6 +10,7 @@ pub mod embed_http;
 pub mod hybrid;
 pub mod ingest;
 pub mod lexical;
+pub mod links;
 pub mod mdchunk;
 pub mod parse_issues;
 pub mod parser;

@@ -45,6 +45,14 @@ enum Commands {
         #[arg(long)]
         force_home: bool,
     },
+    #[command(about = "Rebuilds the doc → code links from the index (also done by sync)")]
+    Links,
+    #[command(about = "Updates ctxq in place (official installer, checksum-verified), then restarts its daemon")]
+    Upgrade {
+        /// A tag such as v3.1.0 (default: latest release)
+        #[arg(long)]
+        version: Option<String>,
+    },
     #[command(about = "Index health: integrity, coverage, freshness")]
     Doctor {
         #[arg(long, value_name = "NAME=PATH")]
@@ -351,6 +359,8 @@ fn main() -> anyhow::Result<()> {
             resolve_embedder(cli.path.as_deref(), cli.embeddings)?,
             force_home,
         )?,
+        Commands::Links => ctxq::cli::commands::run_links(cli.path.as_deref())?,
+        Commands::Upgrade { version } => ctxq::cli::upgrade::run_upgrade(cli.path.as_deref(), version.as_deref())?,
         Commands::Doctor { workspace, all } => run_doctor(cli.path.as_deref(), &workspace, all)?,
         Commands::Daemon { stop: true, .. } => run_daemon_stop(cli.path.as_deref())?,
         Commands::Daemon { http, .. } => {

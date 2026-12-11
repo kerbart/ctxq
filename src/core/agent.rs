@@ -71,7 +71,7 @@ pub fn search(engine: &DocEngine, root: &Path, args: &SearchArgs) -> Result<Valu
             } else {
                 display_path(root, &r.source)
             };
-            json!({
+            let mut v = json!({
                 "rank": i + 1,
                 "score": r.score.map(|s| (s * 1000.0).round() / 1000.0),
                 "source": source,
@@ -81,7 +81,12 @@ pub fn search(engine: &DocEngine, root: &Path, args: &SearchArgs) -> Result<Valu
                 "text": clip(&r.text, args.max_chars),
                 "meta": r.meta,
                 "origin": r.origin,
-            })
+            });
+            // Code passage cited by a document (doc → code links): one path, only when known.
+            if let Some(doc) = &r.documented_in {
+                v["documented_in"] = json!(display_path(root, doc));
+            }
+            v
         })
         .collect();
     let mut out = json!({ "query": args.query, "results": results });

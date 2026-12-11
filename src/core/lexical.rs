@@ -62,22 +62,80 @@ pub const DEFAULT_LOOKUP_TERMS: &[&str] = &[
     "path",
 ];
 
+/// Splits `camelCase` / `PascalCase` / `HTTPServer` words into their parts.
+static CAMEL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Z]+[a-z0-9]*|[a-z0-9]+").unwrap());
+static CAMEL_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9]*[a-z0-9][A-Z][A-Za-z0-9]*").unwrap());
+
+/// Lower-cases and folds Latin diacritics (`é` → `e`, `œ` → `oe`): French text
+/// is otherwise cut at every accent by the ASCII token pattern, and the
+/// unaccented spelling of a word would never match the accented one.
+pub fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
+            'ç' => out.push('c'),
+            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
+            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
+            'ñ' => out.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => out.push('o'),
+            'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+            'œ' => out.push_str("oe"),
+            'æ' => out.push_str("ae"),
+            'ß' => out.push_str("ss"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Light plural folding for plain words (FR/EN): `tables` → `table`,
+/// `services` → `service`. Identifiers (digits, separators) are left alone.
+fn stem(tok: &str) -> Option<String> {
+    let b = tok.as_bytes();
+    if b.len() > 4 && b[b.len() - 1] == b's' && b[b.len() - 2] != b's' && b.iter().all(u8::is_ascii_lowercase) {
+        Some(tok[..tok.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
 /// Tokenises keeping the WHOLE compound identifier *and* its sub-parts:
-/// `app.example.com` → `app.example.com`, `app`, `example`, `com`.
+/// `app.example.com` → `app.example.com`, `app`, `example`, `com`;
+/// `safeReturnPath` → `safereturnpath`, `safe`, `return`, `path`.
+/// Plain words are also emitted without their plural `s`.
 pub fn tokenize(text: &str) -> Vec<String> {
-    let lower = text.to_lowercase();
+    let lower = fold(text);
     let mut out = Vec::new();
     for m in TOKEN_RE.find_iter(&lower) {
         let tok = m.as_str();
         if tok.chars().count() >= 2 {
             out.push(tok.to_string());
+            if let Some(s) = stem(tok) {
+                out.push(s);
+            }
         }
         if tok.contains(['.', '_', '-']) {
-            out.extend(
-                tok.split(['.', '_', '-'])
-                    .filter(|p| p.chars().count() >= 2)
-                    .map(str::to_string),
-            );
+            for p in tok.split(['.', '_', '-']).filter(|p| p.chars().count() >= 2) {
+                out.push(p.to_string());
+                if let Some(s) = stem(p) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    for w in CAMEL_WORD_RE.find_iter(text) {
+        for p in CAMEL_RE.find_iter(w.as_str()) {
+            let p = p.as_str().to_ascii_lowercase();
+            if p.len() >= 2 {
+                if let Some(s) = stem(&p) {
+                    out.push(s);
+                }
+                out.push(p);
+            }
         }
     }
     out
@@ -114,6 +172,36 @@ impl IdRouter {
     pub fn is_identifier_query(&self, query: &str) -> bool {
         ID_RE.is_match(query) || self.lookup.as_ref().is_some_and(|r| r.is_match(query))
     }
+}
+
+/// Questions about WHERE something is implemented: the answer is a source
+/// file even when specs describe the same feature at length. Matched on the
+/// folded query (no accents), French and English.
+static CODE_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(ou|where)\b|\b(dans )?(quel|quels|quelle|quelles|which) (fichier|module|script|composant|classe|fonction|methode|dao|service|job|gabarit|template|file|class|function|method|component|endpoint)s?\b|\b(implemente|implementation|implemented|code source|source code)\b",
+    )
+    .unwrap()
+});
+static DOC_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(doc|docs|documentation|documente|documentee|documented|runbook|adr|guide|procedure|spec|specs|specification|specifie|specifiee|specified|decrit|decrite|described|explique|expliquee|explained|regle|regles|rule|rules)\b").unwrap()
+});
+
+/// Does the question look for an implementation rather than an explanation?
+pub fn is_code_query(query: &str) -> bool {
+    let q = fold(query);
+    CODE_INTENT_RE.is_match(&q) && !DOC_INTENT_RE.is_match(&q)
+}
+
+/// Extensions whose passages are source code (text-search windows).
+pub fn is_code_path(path: &str) -> bool {
+    const EXTS: &[&str] = &[
+        "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "java", "kt", "kts", "cs", "go", "rb",
+        "php", "swift", "scala", "c", "h", "cc", "cpp", "hpp", "m", "sh", "bash", "zsh", "ps1",
+        "sql", "lua", "dart", "vue", "svelte", "groovy", "tf", "bicep", "j2",
+    ];
+    path.rsplit_once('.')
+        .is_some_and(|(_, e)| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 /// Routing with the default vocabulary.
@@ -269,6 +357,26 @@ mod tests {
             tokenize("app.example.com"),
             ["app.example.com", "app", "example", "com"]
         );
+    }
+
+    #[test]
+    fn tokenize_folds_accents_camel_case_and_plurals() {
+        let t = tokenize("Électricité des tables safeReturnPath");
+        for want in ["electricite", "tables", "table", "safereturnpath", "safe", "return", "path"] {
+            assert!(t.iter().any(|x| x == want), "{want} missing from {t:?}");
+        }
+        assert!(tokenize("status.example.com").iter().all(|x| x != "statu.example.com"));
+    }
+
+    #[test]
+    fn detects_code_questions() {
+        assert!(is_code_query("Où est calculée la tranche de consommation ?"));
+        assert!(is_code_query("Quel script Jenkins déclenche la ventilation ?"));
+        assert!(is_code_query("where is the retry policy implemented"));
+        assert!(!is_code_query("Où est documentée la procédure de mise en prod ?"));
+        assert!(!is_code_query("Où est spécifié le comportement de la fenêtre ?"));
+        assert!(!is_code_query("Pourquoi le statut n'est-il pas lu dans le CRM ?"));
+        assert!(is_code_path("src/Arbitrator.cs") && !is_code_path("docs/a.md"));
     }
 
     #[test]
