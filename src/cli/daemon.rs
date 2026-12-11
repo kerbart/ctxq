@@ -329,11 +329,24 @@ pub fn ask(
     req: &Value,
     autostart: bool,
 ) -> Option<Value> {
+    ask_with(paths, settings, req, autostart, &|_| {})
+}
+
+/// `ask`, telling `stage` what it is waiting for: "start" when the daemon has
+/// to be launched (it loads the index first), "query" once connected.
+pub fn ask_with(
+    paths: &ProjectPaths,
+    settings: &Settings,
+    req: &Value,
+    autostart: bool,
+    stage: &dyn Fn(&str),
+) -> Option<Value> {
     let sock = socket_path(paths, settings);
     let mut stream = UnixStream::connect(&sock).ok().or_else(|| {
         if !autostart || !spawn_daemon(paths).is_ok() {
             return None;
         }
+        stage("start");
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if let Ok(s) = UnixStream::connect(&sock) {
@@ -346,6 +359,7 @@ pub fn ask(
     stream
         .set_read_timeout(Some(Duration::from_secs(120)))
         .ok()?;
+    stage("query");
     writeln!(stream, "{req}").ok()?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).ok()?;

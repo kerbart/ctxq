@@ -163,13 +163,17 @@ pub fn run_search(
     let settings = Settings::load(&paths.root_dir)?;
     let fr = settings.scan.lang.eq_ignore_ascii_case("fr");
     let root = paths.root_dir.clone();
+    let (fr_msg, size) = (fr, crate::cli::pretty::index_size(&paths.docs_db));
+    let say = |en: &str, fr: &str| if fr_msg { fr.to_string() } else { en.to_string() };
+    let waiting = crate::cli::pretty::Waiting::start(&say("connecting to the index…", "connexion à l'index…"));
+    let took = std::cell::Cell::new(None);
     let emit = |data: &Value| {
         if json_out {
             println!("{data}");
         } else if crate::cli::pretty::enabled() {
             print!(
                 "{}",
-                crate::cli::pretty::render(query, data, full, fr, &root)
+                crate::cli::pretty::render(query, data, full, fr, &root, took.get())
             );
         } else {
             print!("{}", format_results(query, data, full, fr));
@@ -185,7 +189,21 @@ pub fn run_search(
             "since": filters.since,
             "path_prefixes": filters.path_prefixes,
         });
-        if let Some(resp) = daemon::ask(&paths, &settings, &ask, true) {
+        // The daemon opens its socket before loading the index: after a cold
+        // start, the wait for the first answer is mostly that load.
+        let cold = std::cell::Cell::new(false);
+        let stage = |s: &str| match s {
+            "start" => {
+                cold.set(true);
+                waiting.stage(&say("starting the daemon…", "démarrage du daemon…"))
+            }
+            _ if cold.get() => waiting.stage(&say(
+                &format!("first search: loading the index ({size}) into memory, then ranking…"),
+                &format!("première recherche : chargement de l'index ({size}) en mémoire, puis classement…"),
+            )),
+            _ => waiting.stage(&say("searching: embedding the question, ranking…", "recherche : vectorisation de la question, classement…")),
+        };
+        if let Some(resp) = daemon::ask_with(&paths, &settings, &ask, true, &stage) {
             if resp["ok"].as_bool() != Some(true) {
                 let err = resp["error"].as_str().unwrap_or("daemon error");
                 if err.contains("database is locked") || err.contains("Error code 5") {
@@ -195,11 +213,14 @@ pub fn run_search(
                 }
                 bail!("{err}");
             }
+            took.set(Some(waiting.done()));
             emit(&resp["data"]);
             return Ok(());
         }
     }
+    waiting.stage(&say(&format!("loading the index ({size})…"), &format!("chargement de l'index ({size})…")));
     let (paths, engine) = open_existing(target, embedder()?)?;
+    waiting.stage(&say("searching: embedding the question, ranking…", "recherche : vectorisation de la question, classement…"));
     let value = agent::search(
         &engine,
         &paths.root_dir,
@@ -210,6 +231,7 @@ pub fn run_search(
             max_chars: 0,
         },
     )?;
+    took.set(Some(waiting.done()));
     emit(&value);
     Ok(())
 }
@@ -640,7 +662,7 @@ fn emit_q(query: &str, data: &Value, full: bool, json_out: bool, fr: bool, root:
     } else if crate::cli::pretty::enabled() {
         print!(
             "{}",
-            crate::cli::pretty::render(query, data, full, fr, root)
+            crate::cli::pretty::render(query, data, full, fr, root, None)
         );
     } else {
         print!("{}", format_results(query, data, full, fr));

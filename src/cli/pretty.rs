@@ -6,8 +6,57 @@
 use std::io::IsTerminal;
 use std::path::Path;
 
+use std::time::{Duration, Instant};
+
+use indicatif::{ProgressBar, ProgressStyle};
 use regex::Regex;
 use serde_json::Value;
+
+/// What a search is doing while the human waits (stderr, TTY only; a no-op
+/// for pipes and agents). Cleared before the results are printed.
+pub struct Waiting {
+    bar: Option<ProgressBar>,
+    start: Instant,
+}
+
+impl Waiting {
+    pub fn start(first: &str) -> Self {
+        let bar = (enabled() && std::io::stderr().is_terminal()).then(|| {
+            let pb = ProgressBar::new_spinner();
+            pb.set_style(ProgressStyle::with_template("  {spinner:.yellow} {msg} {elapsed:.dim}").unwrap());
+            pb.enable_steady_tick(Duration::from_millis(90));
+            pb.set_message(first.to_string());
+            pb
+        });
+        Self { bar, start: Instant::now() }
+    }
+
+    pub fn stage(&self, msg: &str) {
+        if let Some(pb) = &self.bar {
+            pb.set_message(msg.to_string());
+        }
+    }
+
+    pub fn done(self) -> Duration {
+        if let Some(pb) = &self.bar {
+            pb.finish_and_clear();
+        }
+        self.start.elapsed()
+    }
+}
+
+fn human_bytes(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{} MB", n >> 20),
+        n => format!("{} KB", (n >> 10).max(1)),
+    }
+}
+
+/// « loading the index (860 MB) » for the stage messages.
+pub fn index_size(db: &Path) -> String {
+    std::fs::metadata(db).map(|m| human_bytes(m.len())).unwrap_or_default()
+}
 
 const ACCENT: &str = "\x1b[38;5;179m";
 const PATH: &str = "\x1b[38;5;110m";
@@ -97,7 +146,7 @@ fn link(source: &str, start: u64, end: u64, root: &Path) -> String {
     }
 }
 
-pub fn render(query: &str, data: &Value, full: bool, fr: bool, root: &Path) -> String {
+pub fn render(query: &str, data: &Value, full: bool, fr: bool, root: &Path, took: Option<Duration>) -> String {
     let w = width();
     let results: Vec<&Value> = data["results"].as_array().into_iter().flatten().collect();
     let best = results.iter().filter_map(|r| r["score"].as_f64()).fold(0.0_f64, f64::max).max(1e-9);
@@ -108,7 +157,10 @@ pub fn render(query: &str, data: &Value, full: bool, fr: bool, root: &Path) -> S
     } else {
         format!("{} result{}", results.len(), if results.len() > 1 { "s" } else { "" })
     };
-    out.push_str(&format!("\n {ACCENT}{BOLD}ctx{RESET}{ACCENT}q{RESET}  {BOLD}{}{RESET}  {MUTE}{count}{RESET}\n", cut(query, w.saturating_sub(24))));
+    let took = took
+        .map(|d| if d.as_millis() < 1000 { format!(" · {} ms", d.as_millis()) } else { format!(" · {:.1} s", d.as_secs_f64()) })
+        .unwrap_or_default();
+    out.push_str(&format!("\n {ACCENT}{BOLD}ctx{RESET}{ACCENT}q{RESET}  {BOLD}{}{RESET}  {MUTE}{count}{took}{RESET}\n", cut(query, w.saturating_sub(30))));
     if results.is_empty() {
         out.push_str(&format!("\n   {MUTE}{}{RESET}\n\n", if fr { "aucun passage trouvé" } else { "no passage found" }));
         return out;
@@ -147,11 +199,12 @@ mod tests {
     fn renders_rank_path_and_highlight() {
         let data = json!({"results": [{"rank": 1, "score": 0.9, "breadcrumb": "Ports > api", "text": "api listens on port 3042",
             "source": "infra/ports.md", "lines": [4, 6]}]});
-        let out = render("port api", &data, false, false, Path::new("/nonexistent"));
+        let out = render("port api", &data, false, false, Path::new("/nonexistent"), Some(Duration::from_millis(42)));
         assert!(out.contains("infra/ports.md"));
         assert!(out.contains("Ports › api"));
         assert!(out.contains(&format!("{ACCENT}{BOLD}port")));
         assert!(out.contains("1 result"));
+        assert!(out.contains("42 ms"));
     }
 
     #[test]
@@ -162,7 +215,7 @@ mod tests {
 
     #[test]
     fn empty_results_say_so() {
-        let out = render("x", &json!({"results": []}), false, true, Path::new("/"));
+        let out = render("x", &json!({"results": []}), false, true, Path::new("/"), None);
         assert!(out.contains("aucun passage"));
     }
 }
