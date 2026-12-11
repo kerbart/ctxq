@@ -1,7 +1,7 @@
 //! Index location for a workspace.
 //!
-//! `./.ctxq/` if it exists, otherwise `$CTXQ_CACHE_DIR` or
-//! `~/.cache/ctxq/<name>-<hash>/`.
+//! `./.ctxq/` if it holds an index (or exists while the cache holds none),
+//! otherwise `$CTXQ_CACHE_DIR` or `~/.cache/ctxq/<name>-<hash>/`.
 
 use std::path::{Path, PathBuf};
 
@@ -21,10 +21,17 @@ impl ProjectPaths {
             Some(p) => absolutize(p),
             None => std::env::current_dir().context("current directory")?,
         };
-        let cache_dir = if root_dir.join(".ctxq").is_dir() {
-            root_dir.join(".ctxq")
+        // In-repo index only when it holds one (or was asked for and is still
+        // empty): scan output lands in `.ctxq/generated` too, and must not
+        // shadow an index that lives in the cache.
+        let in_repo = root_dir.join(".ctxq");
+        let cached = cache_base()?.join(cache_key(&root_dir));
+        let cache_dir = if in_repo.join("docs.db").is_file()
+            || (in_repo.is_dir() && !cached.join("docs.db").is_file())
+        {
+            in_repo
         } else {
-            cache_base()?.join(cache_key(&root_dir))
+            cached
         };
         std::fs::create_dir_all(&cache_dir)
             .with_context(|| format!("creating {}", cache_dir.display()))?;
